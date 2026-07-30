@@ -1,25 +1,20 @@
 # Data
 
-This repository ships **small random samples** of the two training files, enough to
-exercise the full pipeline end to end. The complete corpora are not distributed here.
+Small random samples of the two training files, enough to run the full pipeline. The
+complete corpora are not distributed here.
 
 | File | Bundled | Full run |
 |---|---|---|
 | `sft/hotpotqa_train.jsonl` | 500 passages | 361,788 passages |
 | `rl/hotpotqa_nq_train.jsonl` | 200 episodes | 118,153 episodes |
 
-Both samples were drawn uniformly at random with seed 42, not sliced from the head,
-so their label / dataset mix reflects the full files.
+Both were drawn uniformly at random with seed 42 rather than sliced from the head, so
+the label and dataset mix reflects the full files.
 
-To train on your own data, point `train_data_path` in `configs/sft_config.yaml` or
-`configs/rl_config.yaml` at a file in the corresponding schema below. Nothing else
-needs to change.
+To use your own data, point `train_data_path` in the corresponding config at a file in
+the schema below.
 
----
-
-## `sft/hotpotqa_train.jsonl` — sentence-level supervision
-
-One line per passage:
+## `sft/hotpotqa_train.jsonl`
 
 ```json
 {
@@ -33,26 +28,18 @@ One line per passage:
 }
 ```
 
-- `sentences[0]` carries the passage title folded in as `"{title}\n{first sentence}"`.
-  This is what `src/utils/text.py:prepend_title` produces, and the RL data
-  uses the same convention — keep it consistent or the two stages see different inputs.
-- `labels[i] = 1` iff sentence `i` is a supporting fact for `query`. `len(labels)` must
-  equal `len(sentences)`.
+`sentences[0]` carries the title folded in as `"{title}\n{first sentence}"` — what
+`src/utils/text.py:prepend_title` produces, and the same convention the RL data uses.
+`labels[i] = 1` iff sentence `i` is a supporting fact; `len(labels) == len(sentences)`.
 
-**Provenance.** HotpotQA (fullwiki, train split) with supporting-fact annotations, then
-(a) balanced at the passage level so positive and negative passages appear in roughly
-equal numbers, and (b) answer-augmented. Positive rate over sentences in the bundled
-sample is ~17%.
+HotpotQA (fullwiki, train) with supporting-fact annotations, balanced at the passage
+level and answer-augmented. Positive rate over sentences in the sample is ~17%.
 
-Leaving `train_data_path` unset instead builds the train set directly from HuggingFace
+Leaving `train_data_path` unset builds the train set from HuggingFace
 `hotpotqa/hotpot_qa` (`fullwiki`) with no balancing — see
 `src/sft/dataset.py:HotpotQASFTDataset._build_samples`.
 
----
-
-## `rl/hotpotqa_nq_train.jsonl` — RL episodes
-
-One line per episode:
+## `rl/hotpotqa_nq_train.jsonl`
 
 ```json
 {
@@ -67,33 +54,27 @@ One line per episode:
 }
 ```
 
-- `passages` is a list of passages, each already **sentence-split offline** — the loader
-  (`src/rl/dataset.py:load_presplit_episodes`) is a plain JSON parse, which matters
-  because splitting 118k episodes at startup is otherwise the init bottleneck. The
-  reference files were split with spaCy `en_core_web_sm` using only the `senter` pipe
-  (`ner`/`tagger`/`parser`/`lemmatizer` disabled), then title-folded with
-  `src/utils/text.py:prepend_title`. Any sentence splitter works as long as it is
-  applied consistently across both training stages.
-- `answer` is the list of accepted gold strings; EM/F1 reduce with `max` over the list.
-- The bundled file has 5 passages per episode (top-5 retrieval).
+`passages` is sentence-split offline so the loader is a plain JSON parse — splitting
+118k episodes at startup is otherwise the init bottleneck. The reference files were
+split with spaCy `en_core_web_sm` using only the `senter` pipe, then title-folded with
+`prepend_title`; any splitter works if applied consistently across both stages.
+`answer` is the list of accepted golds, over which EM/F1 reduce with `max`. The bundled
+file has 5 passages per episode.
 
-**Provenance.** HotpotQA (70,601) + Natural Questions (47,552), concatenated and shuffled
-with seed 42. For each question, Contriever retrieved the top-5 Wikipedia passages, which
-were then sentence-split and cached in the shape above.
+HotpotQA (70,601) + Natural Questions (47,552), concatenated and shuffled with seed 42.
+Contriever retrieved the top-5 Wikipedia passages per question.
 
 Two properties are deliberate:
 
-1. **Retrieved, not gold, context.** The answer is present in the context in only ~50–60%
-   of episodes. Training on gold context (where the answer is almost always present) makes
-   the compression/quality trade-off easier than what the policy faces at inference time.
-2. **Context-dependent subset (`ctxdep`).** Episodes the reader answers correctly with *no
-   context at all* (no-context EM = 1) were removed. On those episodes the reward is flat
-   with respect to compression — the reader answers from parametric knowledge either way —
-   so they contribute no gradient signal and bias the policy toward over-compression.
+1. **Retrieved, not gold, context.** The answer appears in only ~50–60% of episodes.
+   Gold context makes the compression/quality trade-off easier than what the policy
+   faces at inference time.
+2. **Context-dependent subset (`ctxdep`).** Episodes the reader answers correctly with
+   no context at all were removed. Their reward is flat with respect to compression, so
+   they give no gradient signal and bias the policy toward over-compression.
 
-Retrieval and the ctxdep filtering are preprocessing steps and are not part of this
-repository; the files above are their output. Reproducing them requires a Wikipedia
-passage index, which is not distributed here.
+Retrieval and the ctxdep filtering are preprocessing steps, not part of this repository;
+reproducing them needs a Wikipedia passage index, which is not distributed here.
 
 Leaving `train_data_path` unset falls back to `HotpotQARLDataset`, which builds
 gold-context episodes from HuggingFace `hotpotqa/hotpot_qa` (`fullwiki`).

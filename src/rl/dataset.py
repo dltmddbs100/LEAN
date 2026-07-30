@@ -33,18 +33,13 @@ class HotpotQARLDataset(Dataset):
 
 
 def load_presplit_episodes(path: str, num_samples: int = -1) -> List[Dict[str, Any]]:
-    """Loader for a pre-split episode JSONL.
+    """Loader for a pre-split episode JSONL (see ``data/README.md`` for the schema).
 
-    Each line is already in the final ``{query, answer, passages}`` episode shape
-    produced offline (see ``data/README.md``), where ``passages`` is a list of
-    sentence-lists with the title already folded into each passage's first
-    sentence. Sentence-splitting every passage at load time is the init bottleneck
-    at this corpus size, so it is done once ahead of time and the top-k retrieval
-    slice baked into the file; loading here is just a JSON parse. The retrieval
-    budget k is implicit in which file you point at.
+    Sentence-splitting and the top-k slice are done offline, so this is just a JSON
+    parse; at 118k episodes, splitting at load time is the init bottleneck. k is
+    implicit in which file you point at.
 
-    ``num_samples`` (-1 = all) caps how many lines are read, stopping early so a
-    small pass doesn't read the whole file.
+    ``num_samples`` (-1 = all) stops early instead of reading the whole file.
     """
     episodes: List[Dict[str, Any]] = []
     with open(path) as f:

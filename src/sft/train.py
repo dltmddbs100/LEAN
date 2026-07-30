@@ -169,10 +169,9 @@ def train(config: dict):
         tokenizer, split="train", max_seq_len=config["max_seq_len"],
         data_path=config.get("train_data_path"),
     )
-    # Held-out eval is opt-in: eval_steps=0 (the shipped default) skips building the
-    # validation set entirely, so SFT runs on the train jsonl alone with no HuggingFace
-    # download. Set eval_steps>0 to evaluate against hotpot_qa fullwiki `validation`
-    # every N steps; that path also writes the best-F1 checkpoint to `best/`.
+    # eval_steps=0 (default) skips the validation set entirely, so SFT runs on the
+    # train jsonl alone with no HuggingFace download. >0 evaluates against hotpot_qa
+    # fullwiki `validation` and writes the best-F1 checkpoint to `best/`.
     eval_steps = config.get("eval_steps", 0)
     val_dataset = (
         HotpotQASFTDataset(

@@ -1,24 +1,10 @@
 #!/bin/bash
-# RL fine-tuning of the sentence compressor with RLOO against a frozen LLM reader.
-#
-#   bash scripts/run_rl.sh                          # configs/rl_config.yaml
-#   bash scripts/run_rl.sh configs/my_config.yaml   # custom config
-#
-# This script owns the full run: it starts the standalone vLLM reader server on its
-# own GPU, waits for it to become healthy, launches distributed training, and tears
-# the server down on exit (any exit path).
-#
-# The reader runs as a SEPARATE PROCESS rather than in-process on purpose: it then
-# carries no torch.distributed state and cannot deadlock against the accelerate
-# process group. The trainer reaches it over HTTP.
-#
-# GPU layout (defaults): training on GPUs 0,1,2 and the reader on the GPU named by
-# `reader_gpu` in the config (3). Total 4 GPUs.
-#
-# Environment overrides:
-#   TRAIN_DEVICE  comma-separated GPU ids for training  (default: 0,1,2)
-#   NUM_GPUS      processes for accelerate              (default: ids in TRAIN_DEVICE)
-#   VLLM_LOG      vLLM server log path                  (default: logs/vllm_server.log)
+# RL fine-tuning.  bash scripts/run_rl.sh [config]
+# Starts the vLLM reader on its own GPU, waits for health, launches training, and
+# tears the server down on exit. The reader is a separate process on purpose: it
+# then holds no torch.distributed state and cannot deadlock against accelerate.
+# Default layout is 4 GPUs — training on 0,1,2 and the reader on `reader_gpu`.
+# Env: TRAIN_DEVICE (default 0,1,2), NUM_GPUS, VLLM_LOG (default logs/vllm_server.log).
 set -e
 
 cd "$(dirname "$0")/.."

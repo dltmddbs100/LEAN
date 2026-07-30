@@ -19,34 +19,23 @@ def compute_reward_components(
 ) -> dict[str, float]:
     """Return the reward together with its components.
 
-        reward = f1 + em_coef * em - lambda_compression * compression_ratio * gate
+    ``em`` is the FiD-style exact match (0/1, max over the gold list) — a sharper
+    bonus on top of the dense f1 that drives credit assignment. It is binary, so it
+    adds no within-group RLOO signal when a group shares the same em; keep em_coef
+    modest.
 
-    ``em`` is the FiD-style exact match (0/1, max over the gold list). It is an
-    optional, configurable bonus on top of the dense f1 signal (em_coef=0 → an
-    f1-only reward): f1 stays the primary, dense term that drives credit
-    assignment while em adds a sharper reward for a fully correct answer. Note em
-    is binary, so it contributes no within-group RLOO signal on groups where all
-    rollouts share the same em — keep em_coef modest and lean on f1.
+    ``gate_metric`` gates the compression term on answer quality, so compressing is
+    only rewarded while the answer stays correct:
+      "none" → 1.0        "f1" → token-f1 (dense, partial credit)
+      "em"   → exact match (sparse)
+      "f1sq" → token-f1², steeper: ~0.16 at f1=0.4, so the penalty is ~6x weaker
+               than ungated — scale lambda_compression up to match.
+    No clipping is needed (f1 ∈ [0,1], em ∈ {0,1}); at quality 0 the penalty
+    vanishes, so breaking the answer to compress pays nothing.
 
-    ``gate_metric`` softly gates the compression term on answer quality so the
-    policy is only rewarded for compressing *when it keeps the answer right*,
-    turning the linear f1↔ratio trade-off into a quality-conditioned one (no more
-    "drop everything once f1 saturates"):
-      "none" → gate = 1.0 (ungated penalty)
-      "f1"   → gate = token-f1   (dense; partial credit retains some incentive)
-      "f1sq" → gate = token-f1²  (steeper than f1: forgiving at mid f1, only bites
-               near f1→1 — concentrates the compression penalty on rollouts that
-               already answer well. Note gate≈0.16 at f1=0.4, so the effective
-               penalty is ~6× weaker than ungated → scale lambda_compression up
-               accordingly, e.g. λ≈2.5–3.0 vs the ungated λ≈0.5.)
-      "em"   → gate = exact match (sparse; only fully-correct rollouts get it)
-    No clipping is applied (f1 ∈ [0,1], em ∈ {0,1} already); when quality is 0 the
-    compression penalty vanishes, so breaking the answer to compress pays nothing.
-
-    Exposing f1, em and compression_ratio separately lets training log them as
-    distinct curves — essential for spotting reward hacking, where the policy
-    drives the reward up by selecting fewer sentences (shrinking the penalty)
-    rather than by producing a better-grounded answer (raising f1).
+    f1, em and compression_ratio are returned separately so training can log them
+    as distinct curves — the way to spot the policy raising reward by selecting
+    fewer sentences rather than by answering better.
     """
     f1 = token_f1(prediction, gold)
     em = float(ems(prediction, gold))

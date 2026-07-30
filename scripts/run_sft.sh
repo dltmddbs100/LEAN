@@ -1,16 +1,8 @@
 #!/bin/bash
-# SFT warm-start for the sentence compressor.
-#
-#   bash scripts/run_sft.sh                          # configs/sft_config.yaml
-#   bash scripts/run_sft.sh configs/my_config.yaml   # custom config
-#
-# Environment overrides:
-#   DEVICE    comma-separated GPU ids           (default: 0,1,2,3)
-#   NUM_GPUS  processes for accelerate          (default: number of ids in DEVICE)
-#
-# The reference run used 4 GPUs x per-device batch 128 = effective batch 512.
-# Changing the GPU count changes the effective batch and therefore the step count;
-# scale `batch_size` in the config to keep the effective batch at 512.
+# SFT warm-start.  bash scripts/run_sft.sh [config]
+# Env: DEVICE (default 0,1,2,3), NUM_GPUS (default: count of DEVICE).
+# The reference run used 4 GPUs x per-device batch 128; scale batch_size if you
+# change the GPU count, or the step count moves.
 set -e
 
 cd "$(dirname "$0")/.."

@@ -686,11 +686,9 @@ def train(config: dict):
         rewards_list = container[0]
 
         # ---- RLOO baseline ----
-        # Advantages are computed once over the FULL rollout batch (available on
-        # every rank after the broadcast above), then sliced per rank — so every
-        # rank uses the same baseline instead of drifting with its own local-shard
-        # statistics. The baseline itself is per-query: leave-one-out within each
-        # contiguous group_size block.
+        # Computed once over the full rollout batch (present on every rank after the
+        # broadcast) then sliced per rank, so ranks share one baseline instead of
+        # drifting with local-shard statistics. Leave-one-out within each group.
         full_rewards = torch.tensor(rewards_list, device=accelerator.device)
         full_advantages = compute_rloo_advantages(full_rewards, group_size)
         my_advantages = full_advantages[rank_start:rank_start + shard_sizes[rank]]

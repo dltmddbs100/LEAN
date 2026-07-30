@@ -10,24 +10,18 @@ from transformers import AutoModel
 class SentenceCompressor(nn.Module):
     """ModernBERT encoder + per-sentence keep/drop head.
 
-    Each sentence's token hidden states are reduced to a single vector by
-    **multi-head attention pooling** before the classifier: the hidden state is
-    split into ``num_heads`` contiguous slices of ``hidden_size // num_heads``,
-    each head has its own query scoring the tokens in its slice, a per-sentence
-    softmax over those scores gives the weights, and the per-head summaries are
-    concatenated and passed through a learned output projection ``out_proj``
-    (Linear H→H, bias-free to match ModernBERT).
+    Sentences are pooled by multi-head attention: the hidden state is split into
+    ``num_heads`` contiguous slices, each head scores the tokens in its slice
+    against a learned query, a per-sentence softmax gives the weights, and the
+    head summaries are concatenated and passed through ``out_proj`` (Linear H→H,
+    bias-free to match ModernBERT). Adds ~0.59M params at H=768.
 
-    Mean pooling is the special case where every token scores equally, so the
-    queries are zero-initialized and ``out_proj`` is identity-initialized: at step
-    0 the pooling is *exactly* mean pooling, and training can only specialize it.
-    Adds ``num_heads`` query rows + ``H*H`` projection params (~0.59M for H=768).
-    Same primitive as LooComp's multi-head attention pooling, but applied
-    per-sentence in one pass (no leave-one-out).
+    Mean pooling is the case where every token scores equally, so zero-init
+    queries + identity-init ``out_proj`` make step 0 exactly mean pooling. Same
+    primitive as LooComp's, applied per-sentence in one pass (no leave-one-out).
 
-    ``num_heads`` is a property of the trained checkpoint: it is saved by
-    ``save_head`` and read back by ``from_checkpoint``, so RL never has to be told
-    how the SFT checkpoint was configured.
+    ``num_heads`` is saved by ``save_head`` and read back by ``from_checkpoint``,
+    so RL is never told how the SFT checkpoint was configured.
     """
 
     def __init__(
@@ -48,22 +42,17 @@ class SentenceCompressor(nn.Module):
             raise ValueError(f"num_heads must be >= 1 (got {h})")
         if hidden_size % h != 0:
             raise ValueError(f"num_heads={h} must divide hidden_size={hidden_size}")
-        # Per-head query over a contiguous H/h slice. Zero-init → uniform softmax →
-        # each head = slice mean; the concat of slices is the full mean vector.
+        # Zero-init + identity out_proj ⇒ step 0 is exactly mean pooling.
         self.attn_query = nn.Parameter(torch.zeros(h, hidden_size // h))
-        # bias-free to match ModernBERT (all linear biases disabled); identity
-        # weight init → with zero queries the concat of slice-means passes through
-        # unchanged, so step 0 is exactly mean pooling.
         self.out_proj = nn.Linear(hidden_size, hidden_size, bias=False)
         nn.init.eye_(self.out_proj.weight)
 
-    # ---- checkpoint I/O (RL-compatible head format, pooling-aware) ----
+    # ---- checkpoint I/O ----
     def save_head(self, path) -> None:
         """Save the task head next to the encoder (which is saved separately).
 
-        The classifier goes to ``classifier.pt``, the pooling parameters to
-        ``pooling_head.pt``, and the head count to ``pooling_config.json`` so a
-        checkpoint is self-describing and ``from_checkpoint`` needs no arguments.
+        Classifier → ``classifier.pt``, pooling params → ``pooling_head.pt``,
+        head count → ``pooling_config.json``.
         """
         path = Path(path)
         torch.save(self.classifier.state_dict(), path / "classifier.pt")
@@ -82,8 +71,7 @@ class SentenceCompressor(nn.Module):
     def from_checkpoint(cls, path, **encoder_kwargs) -> "SentenceCompressor":
         """Reconstruct from a saved checkpoint (encoder dir + head files).
 
-        The head count is read from ``pooling_config.json``, so RL never has to be
-        told how the SFT checkpoint was configured. ``encoder_kwargs`` (e.g.
+        Head count comes from ``pooling_config.json``. ``encoder_kwargs`` (e.g.
         ``torch_dtype``, ``attn_implementation``) are forwarded to
         ``AutoModel.from_pretrained``.
         """
@@ -113,10 +101,8 @@ class SentenceCompressor(nn.Module):
         sentence_ids: torch.Tensor,      # (B, L)
         num_sentences: int,
     ) -> torch.Tensor:                   # (B, num_sentences, H)
-        # Multi-head: split H into `num_heads` contiguous slices, score each head
-        # over its own slice, per-sentence softmax over tokens, concat the head
-        # summaries, then a learned output projection. Same fp32-softmax contract
-        # as the single-head path. q=0 + identity out_proj ⇒ exactly mean at init.
+        # Scores are taken in the hidden dtype but softmaxed in fp32, so the fp32
+        # weights promote the pooled vector to fp32 for an fp32 classifier.
         B, L, H = hidden_states.shape
         h = self.num_heads
         hd = H // h

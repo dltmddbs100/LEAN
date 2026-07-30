@@ -44,17 +44,15 @@ def compute_rloo_advantages(rewards: torch.Tensor, group_size: int) -> torch.Ten
 class RLOOAlgorithm:
     """REINFORCE with a per-query leave-one-out baseline (RLOO).
 
-    The update itself is vanilla REINFORCE — a single on-policy epoch, plain
+    The update is vanilla REINFORCE: one on-policy epoch, plain
     ``-advantage * log_prob``, no KL and no importance-sampling clip. RLOO lives
-    entirely in the *advantage estimator*: the caller computes advantages with
-    ``compute_rloo_advantages(rewards, group_size)`` over groups of `group_size`
-    rollouts per query. `group_size` is stored here so the training loop can read
-    it back when expanding the rollout buffer and grouping rewards.
+    in the advantage estimator — the caller uses ``compute_rloo_advantages``.
+    `group_size` is stored here for the training loop to read back when expanding
+    the rollout buffer.
 
-    `entropy_coef` adds a per-sentence entropy *bonus* to the objective
-    (loss -= entropy_coef * H[π]) to counter the post-SFT logit saturation that
-    collapses policy entropy and kills the within-group reward variance RLOO
-    learns from. 0.0 (default) disables it.
+    `entropy_coef` adds an entropy bonus (loss -= coef * H[π]) against the
+    post-SFT logit saturation that collapses the within-group reward variance
+    RLOO learns from. 0.0 disables it.
     """
 
     def __init__(self, group_size: int, entropy_coef: float = 0.0):
