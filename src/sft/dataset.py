@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizer
 
-from src.utils.sentence_split import prepend_title
+from src.utils.text import prepend_title
 
 
 def tokenize_passage(

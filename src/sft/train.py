@@ -162,8 +162,7 @@ def train(config: dict):
     tokenizer = AutoTokenizer.from_pretrained(config["model_name"])
     model = SentenceCompressor(
         config["model_name"],
-        pooling=config.get("pooling", "mean"),
-        num_heads=config.get("pooling_num_heads", 1),
+        num_heads=config.get("pooling_num_heads", 8),
     )
 
     train_dataset = HotpotQASFTDataset(

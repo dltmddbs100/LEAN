@@ -27,17 +27,9 @@ reader_host: 127.0.0.1
 reader_port: 8001
 
 # ---------------------------------------------------------------------------
-# Algorithm
+# Algorithm — RLOO (REINFORCE with a per-query leave-one-out baseline)
 # ---------------------------------------------------------------------------
-algorithm: rloo   # reinforce | reinforce_plus | rloo
 run_name: lean-base-rl
-
-reinforce:
-  baseline: global_batch   # advantage = reward - mean(full rollout batch); single sample per question
-
-reinforce_plus:
-  normalize_advantage: true
-  epochs_per_rollout: 4
 
 rloo:
   # Independent rollouts per query. Each sample's advantage is its reward minus the
@@ -51,31 +43,18 @@ rloo:
 # Reward
 # ---------------------------------------------------------------------------
 reward:
-  reward_mode: legacy        # legacy | floor.
-                             # legacy = f1 + em_coef*em - lambda*(selected/total)*gate (gate_metric below).
-                             # floor  = SFT-reference quality floor (see src/rl/reward.py):
-                             #   reward = quality_penalty*min(f1 - f1_ref, 0)
-                             #          + quality_penalty*em_coef*min(em - em_ref, 0)
-                             #          - lambda_compression*(selected/total)
-                             #   Quality is a one-sided constraint (no bonus above ref), compression penalty
-                             #   always on -> the only reward-increasing direction is "shrink ratio while
-                             #   keeping quality >= SFT ref". gate_metric is ignored in this mode.
-  quality_penalty: 1.0       # floor mode only: weight on the below-ref quality drop. Larger = steeper floor.
-  lambda_compression: 1.0    # reward = f1 + em_coef*em - lambda * (selected/total) * gate
+  # reward = f1 + em_coef*em - lambda_compression*(selected/total)*gate
+  lambda_compression: 1.0
   em_coef: 1.0               # exact-match bonus on top of dense f1 (0 = f1-only). EM is binary,
                              # so keep it modest; f1 stays the primary signal.
-  gate_metric: f1sq          # legacy mode only. Soft quality gate on the compression penalty:
-                             # none | f1 | f1sq | em. `none` = ungated. The others multiply the
-                             # -lambda*ratio term by answer quality, so compression is only rewarded
-                             # when the answer stays (partially) correct. This converts the linear
-                             # f1<->ratio trade-off into a quality-conditioned one and prevents the
+  gate_metric: f1sq          # soft quality gate on the compression penalty: none | f1 | f1sq | em.
+                             # `none` = ungated. The others multiply the -lambda*ratio term by
+                             # answer quality, so compression is only rewarded when the answer
+                             # stays (partially) correct. This converts the linear f1<->ratio
+                             # trade-off into a quality-conditioned one and prevents the
                              # "drop everything once f1 saturates" collapse. No clipping.
-  # NOTE: the keys below are NOT wired into RLOO (only ReinforcePlusAlgorithm has a KL
-  # term, and it uses a hardcoded coefficient against the rollout policy, not an SFT
-  # reference). Left here as placeholders; they currently have no effect.
-  use_kl_penalty: false
-  kl_coef: 0.01
-  kl_estimator: k1           # k1 | k2 | k3
+                             # f1sq is the steepest: gate is ~0.16 at f1=0.4, so the effective
+                             # penalty is ~6x weaker than ungated -> scale lambda_compression up.
 
 # ---------------------------------------------------------------------------
 # Training data

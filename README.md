@@ -32,13 +32,11 @@ SFT environment.
 conda create -n lean-sft python=3.11 -y && conda activate lean-sft
 pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
 pip install -r requirements-sft.txt
-python -m spacy download en_core_web_sm
 
 # --- RL environment ---
 conda create -n lean-rl python=3.11 -y && conda activate lean-rl
 pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
 pip install -r requirements-rl.txt
-python -m spacy download en_core_web_sm
 ```
 
 `environment-sft.yml` / `environment-rl.yml` are conda equivalents.
@@ -120,9 +118,8 @@ the hidden state is split into contiguous per-head slices, each head has a learn
 scoring its slice's tokens, and per-head softmax-weighted summaries are concatenated and
 passed through an output projection. Both the queries (zero-init) and the projection
 (identity-init) are initialized so that **at step 0 the pooling is exactly mean pooling**
-— it can only specialize from there. Pooling type and head count are saved with the
-checkpoint and auto-detected on load, so RL never needs to be told which pooling the SFT
-checkpoint used.
+— it can only specialize from there. The head count is saved with the checkpoint and
+read back on load, so RL never needs to be told how the SFT checkpoint was configured.
 
 ### Stage 1: SFT
 
@@ -171,8 +168,8 @@ configs/           sft_config.yaml, rl_config.yaml — every hyperparameter, com
 scripts/           run_sft.sh, run_rl.sh — one script per stage
 src/models/        SentenceCompressor: encoder + pooling + keep/drop head
 src/sft/           SFT dataset, tokenization/packing, HF Trainer subclass
-src/rl/            episodes, rollout, reward, RLOO/REINFORCE, training loop
-src/utils/         sentence splitting, vLLM reader client, SQuAD-style EM/F1
+src/rl/            episodes, rollout, reward, RLOO, training loop
+src/utils/         title folding, vLLM reader client, SQuAD-style EM/F1
 data/              samples of both training files (see data/README.md)
 ```
 

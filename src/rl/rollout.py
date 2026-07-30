@@ -1,9 +1,8 @@
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Dict, Any
 
 import torch
-import torch.nn.functional as F
 from tqdm import tqdm
 from transformers import PreTrainedTokenizer
 
@@ -16,7 +15,6 @@ class Episode:
     answer: str
     passages: List[List[str]]
     all_actions: List[torch.Tensor]      # per passage: (num_sents,)
-    all_log_probs: List[torch.Tensor]    # per passage: (num_sents,)
     all_sentence_masks: List[torch.Tensor]
     compressed_text: str
     total_selected: int
@@ -36,8 +34,8 @@ def sample_actions(
     classes) so REINFORCE gets an unbiased gradient and the SFT-warm-started
     policy explores locally. `temperature` > 1 flattens the SFT-saturated logits
     to re-inject exploration; the SAME temperature must be used when recomputing
-    log-probs for the loss (see ``SentenceCompressor.get_log_probs``) so the
-    estimator stays on-policy. Evaluation passes greedy=True for a deterministic
+    log-probs for the loss (see ``SentenceCompressor.get_log_probs_and_entropy``)
+    so the estimator stays on-policy. Evaluation passes greedy=True for a deterministic
     argmax decode — argmax(logits / T) == argmax(logits), so temperature is a
     no-op there.
     """
@@ -72,7 +70,7 @@ def rollout_episode(
     greedy: bool = False,
     temperature: float = 1.0,
 ) -> Episode:
-    all_actions, all_log_probs, all_masks = [], [], []
+    all_actions, all_masks = [], []
     compressed_parts = []
     total_selected = total_sentences = 0
     entropy_sum = 0.0
@@ -90,15 +88,8 @@ def rollout_episode(
 
             logits = compressor(iids, amsk, sids, num_sents)         # (1, S, 2)
             actions = sample_actions(logits, greedy=greedy, temperature=temperature).squeeze(0)  # (S,)
-            log_probs = (
-                F.log_softmax(logits / temperature, dim=-1)
-                .squeeze(0)
-                .gather(-1, actions.unsqueeze(-1))
-                .squeeze(-1)
-            )                                                         # (S,) — log π of the *taken* action
 
             all_actions.append(actions)
-            all_log_probs.append(log_probs)
             all_masks.append(torch.ones(num_sents, device=device))
             compressed_parts.append(build_compressed_text(sentences, actions))
             total_selected += int(actions.sum().item())
@@ -113,7 +104,6 @@ def rollout_episode(
         answer=episode["answer"],
         passages=[s for s in episode["passages"] if s],
         all_actions=all_actions,
-        all_log_probs=all_log_probs,
         all_sentence_masks=all_masks,
         compressed_text=" ".join(p for p in compressed_parts if p),
         total_selected=total_selected,
@@ -151,7 +141,7 @@ def batched_greedy_rollout(
     ``rollout_episode`` forwards one passage at a time (batch=1). For a large
     held-out eval set that is the dominant cost, so here every ``passage_batch_size``
     passages are tokenized and forwarded together. This is the same batching idea as
-    ``_recompute_log_probs`` (the "Bug 6" update path), but no-grad + argmax instead
+    ``_recompute_log_probs`` (the update path), but no-grad + argmax instead
     of grad + log-prob-of-taken-action.
 
     Correctness: the encoder forward is independent per row (no cross-passage
@@ -215,7 +205,6 @@ def batched_greedy_rollout(
             answer=ep["answer"],
             passages=[s for s in ep["passages"] if s],
             all_actions=[],
-            all_log_probs=[],
             all_sentence_masks=[],
             compressed_text=" ".join(p for p in comp_parts[ep_idx] if p),
             total_selected=selected[ep_idx],

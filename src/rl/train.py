@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RL training: Two-Stage Rollout→Update with REINFORCE or REINFORCE++."""
+"""RL training: Two-Stage Rollout→Update with RLOO."""
 from __future__ import annotations
 import argparse
 import json
@@ -19,19 +19,13 @@ from accelerate.utils import set_seed, broadcast_object_list
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoTokenizer
 
 from src.models.compressor import SentenceCompressor
 from src.rl.dataset import HotpotQARLDataset, load_presplit_episodes
 from src.rl.rollout import collect_rollouts, batched_greedy_rollout, Episode
-from src.rl.reward import compute_reward_components, build_reference_map, anneal_budget_ratio
-from src.rl.algorithm import (
-    ReinforceAlgorithm,
-    ReinforcePlusAlgorithm,
-    RLOOAlgorithm,
-    compute_advantages,
-    compute_rloo_advantages,
-)
+from src.rl.reward import compute_reward_components
+from src.rl.algorithm import RLOOAlgorithm, compute_rloo_advantages
 from src.sft.dataset import tokenize_passage
 
 
@@ -49,10 +43,7 @@ def _recompute_log_probs(
     passage_batch_size: int = 32,
     temperature: float = 1.0,
 ):
-    """Recompute log_probs with gradient, batching passages for GPU efficiency.
-
-    Bug 6 fix: passages are batched (passage_batch_size at a time) instead of
-    processed one-by-one at batch_size=1.
+    """Recompute log_probs (and policy entropy) with gradient, batching passages.
 
     `temperature` must match the value used at rollout sampling time so the loss
     is the log-prob under the same policy the action was drawn from (on-policy).
@@ -60,8 +51,8 @@ def _recompute_log_probs(
     # Flatten all passages across episodes into a single list
     all_data = []
     for ep_idx, ep in enumerate(episodes):
-        for sentences, actions, ref_lp, smask in zip(
-            ep.passages, ep.all_actions, ep.all_log_probs, ep.all_sentence_masks
+        for sentences, actions, smask in zip(
+            ep.passages, ep.all_actions, ep.all_sentence_masks
         ):
             tok = tokenize_passage(tokenizer, ep.query, sentences, max_seq_len)
             all_data.append({
@@ -70,12 +61,11 @@ def _recompute_log_probs(
                 "amsk": tok["attention_mask"],
                 "sids": tok["sentence_ids"],
                 "actions": actions,
-                "ref_lp": ref_lp.to(device),
                 "mask": smask.to(device),
                 "num_sents": len(sentences),
             })
 
-    lp_per_passage, ref_per_passage, mask_per_passage, ep_idx_list = [], [], [], []
+    lp_per_passage, mask_per_passage, ep_idx_list = [], [], []
     ent_per_passage = []  # per-sentence policy entropy (with grad) for the entropy bonus
 
     for i in range(0, len(all_data), passage_batch_size):
@@ -99,7 +89,6 @@ def _recompute_log_probs(
             ns = d["num_sents"]
             lp_per_passage.append(lp_b[j, :ns])
             ent_per_passage.append(ent_b[j, :ns])
-            ref_per_passage.append(d["ref_lp"])
             mask_per_passage.append(d["mask"])
             ep_idx_list.append(d["ep_idx"])
 
@@ -107,28 +96,24 @@ def _recompute_log_probs(
     n_eps = len(episodes)
     ep_lp: list[list] = [[] for _ in range(n_eps)]
     ep_ent: list[list] = [[] for _ in range(n_eps)]
-    ep_ref: list[list] = [[] for _ in range(n_eps)]
     ep_mask: list[list] = [[] for _ in range(n_eps)]
-    for lp, ent, ref, msk, ep_idx in zip(
-        lp_per_passage, ent_per_passage, ref_per_passage, mask_per_passage, ep_idx_list
+    for lp, ent, msk, ep_idx in zip(
+        lp_per_passage, ent_per_passage, mask_per_passage, ep_idx_list
     ):
         ep_lp[ep_idx].append(lp)
         ep_ent[ep_idx].append(ent)
-        ep_ref[ep_idx].append(ref)
         ep_mask[ep_idx].append(msk)
 
     ep_lp_flat = [torch.cat(parts) for parts in ep_lp if parts]
     ep_ent_flat = [torch.cat(parts) for parts in ep_ent if parts]
-    ep_ref_flat = [torch.cat(parts) for parts in ep_ref if parts]
     ep_mask_flat = [torch.cat(parts) for parts in ep_mask if parts]
 
     max_len = max(len(l) for l in ep_lp_flat)
     lp_batch = torch.stack([F.pad(l, (0, max_len - len(l))) for l in ep_lp_flat])
     ent_batch = torch.stack([F.pad(e, (0, max_len - len(e))) for e in ep_ent_flat])
-    ref_batch = torch.stack([F.pad(l, (0, max_len - len(l))) for l in ep_ref_flat])
     mask_batch = torch.stack([F.pad(m, (0, max_len - len(m))) for m in ep_mask_flat])
 
-    return lp_batch, ref_batch, mask_batch, ent_batch
+    return lp_batch, mask_batch, ent_batch
 
 
 def run_eval(
@@ -253,77 +238,6 @@ def run_eval(
     return avg_f1, avg_em, avg_compression, ctx
 
 
-def compute_train_references(
-    compressor,
-    tokenizer,
-    reader,
-    episodes: List[dict],
-    max_seq_len: int,
-    device,
-    accelerator,
-    passage_batch_size: int = 32,
-    reader_chunk: int = 64,
-) -> dict | None:
-    """Per-example SFT-reference (f1, em) over the train set for reward_mode=floor.
-
-    Run ONCE at step 0 while the policy is still SFT-warm-started: greedily roll
-    out the compressor (same sharded path as ``run_eval``), let the reader answer
-    each example's SFT-compressed context, and record the resulting token-f1/em
-    keyed by query. These become the per-example floors the floor reward defends
-    (the model may not drop any example below its own SFT quality). Returns the
-    ``{query: (f1, em)}`` map on the main process (reward is computed there only),
-    ``None`` on the others. All ranks must call this so the gather stays balanced.
-    """
-    num_procs = accelerator.num_processes
-    rank = accelerator.process_index
-
-    base = len(episodes) // num_procs
-    rem = len(episodes) % num_procs
-    shard_sizes = [base + (1 if i < rem else 0) for i in range(num_procs)]
-    start = sum(shard_sizes[:rank])
-    my_eps = episodes[start:start + shard_sizes[rank]]
-
-    local_eps = batched_greedy_rollout(
-        compressor, tokenizer, my_eps, max_seq_len, device,
-        passage_batch_size=passage_batch_size,
-        show_progress=accelerator.is_main_process,
-    )
-    local_info = [
-        {
-            "query": ep.query,
-            # Empty context (compressor kept nothing) is passed through as "" — no
-            # "[empty]" placeholder — to match the downstream evaluation protocol,
-            # so the reference quality is measured exactly as the reader sees it at eval.
-            "context": ep.compressed_text or "",
-            "answer": ep.answer,
-        }
-        for ep in local_eps
-    ]
-
-    if num_procs > 1:
-        gathered: list = [None] * num_procs
-        dist.all_gather_object(gathered, local_info)
-        flat_info = [item for rank_data in gathered for item in rank_data]
-    else:
-        flat_info = local_info
-
-    if not accelerator.is_main_process:
-        return None
-
-    queries = [d["query"] for d in flat_info]
-    contexts = [d["context"] for d in flat_info]
-    preds: List[str] = []
-    for i in tqdm(
-        range(0, len(queries), reader_chunk),
-        desc="train-ref/reader",
-        unit="chunk",
-        total=(len(queries) + reader_chunk - 1) // reader_chunk,
-    ):
-        preds.extend(reader.batch_generate(queries[i:i + reader_chunk], contexts[i:i + reader_chunk]))
-
-    return build_reference_map(queries, [d["answer"] for d in flat_info], preds)
-
-
 def _log_eval(
     step: int,
     top_k: int,
@@ -443,8 +357,7 @@ def train(config: dict):
     accelerator = Accelerator(mixed_precision=config.get("mixed_precision", "bf16"))
     set_seed(config.get("seed", 42))
 
-    algo_name = config.get("algorithm", "reinforce_plus")
-    run_name = config.get("run_name", f"rl-{algo_name}")
+    run_name = config.get("run_name", "rl-rloo")
 
     # wandb on/off toggle, mirroring SFT's `report_to` config key.
     # Set report_to to anything other than "wandb" (e.g. "none") to disable logging.
@@ -578,19 +491,11 @@ def train(config: dict):
     # Entropy-bonus coefficient (loss -= entropy_coef * H[π]); 0 disables it.
     # Counters post-SFT entropy collapse that starves RLOO's within-group signal.
     entropy_coef = config.get("entropy_coef", 0.0)
-    if algo_name == "reinforce":
-        algo = ReinforceAlgorithm(entropy_coef=entropy_coef)
-    elif algo_name == "rloo":
-        algo = RLOOAlgorithm(group_size=config["rloo"]["group_size"], entropy_coef=entropy_coef)
-    else:
-        algo = ReinforcePlusAlgorithm(
-            epochs_per_rollout=config["reinforce_plus"]["epochs_per_rollout"],
-            entropy_coef=entropy_coef,
-        )
+    algo = RLOOAlgorithm(group_size=config["rloo"]["group_size"], entropy_coef=entropy_coef)
 
     # RLOO draws `group_size` independent rollouts per query so each query gets a
-    # leave-one-out baseline; every other algorithm draws a single sample.
-    group_size = algo.group_size if algo_name == "rloo" else 1
+    # leave-one-out baseline.
+    group_size = algo.group_size
 
     output_dir = Path(config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -602,52 +507,6 @@ def train(config: dict):
     # "none" keeps the original ungated penalty; f1/em only reward compression
     # when the answer is (partially) correct, preventing the f1-saturated collapse.
     gate_metric = config["reward"].get("gate_metric", "none")
-    # Reward mode: "legacy" (gated f1+em-λratio) or "floor" (SFT-reference quality
-    # floor; see reward.py). Default reproduces the original reward. In floor mode
-    # gate_metric is ignored and the per-example f1_ref/em_ref (from the dataset)
-    # drive the floor; quality_penalty (β) scales the below-ref drop.
-    reward_mode = config["reward"].get("reward_mode", "legacy")
-    quality_penalty = config["reward"].get("quality_penalty", 1.0)
-    # budget mode (B): hard keep-ratio ceiling τ; reward = M inside, r_0-slope*(ratio-τ)
-    # over. compress_bonus=0 → pure B (no adaptive term); >0 + gate_metric enables the
-    # quality-gated adaptive compression bonus (gate_metric="ref" reuses f1_ref).
-    budget_ratio = config["reward"].get("budget_ratio", 1.0)
-    r_0 = config["reward"].get("r_0", -0.1)
-    penalty_slope = config["reward"].get("penalty_slope", 0.0)
-    compress_bonus = config["reward"].get("compress_bonus", 0.0)
-    # Optional budget (τ) annealing (budget mode only): tighten the keep-ratio ceiling
-    # from a *snug* start (budget_start ≈ the SFT keep-ratio) down to budget_end over
-    # the first `budget_anneal_end_ratio` fraction of the run, then hold. The shrinking
-    # ceiling is what drives compression — keep-ratio tracks τ(t) while quality is
-    # optimized freely inside the budget → "preserve f1, compress gradually" by
-    # construction (no early bulk-drop dip). Off by default → the static budget_ratio
-    # above is used unchanged (backward compatible). Finish the anneal while the LR is
-    # still alive (budget_anneal_end_ratio ≲ 0.5 under cosine LR).
-    budget_anneal = config["reward"].get("budget_anneal", False)
-    budget_start = config["reward"].get("budget_start", budget_ratio)
-    budget_end = config["reward"].get("budget_end", budget_ratio)
-    budget_anneal_end_ratio = config["reward"].get("budget_anneal_end_ratio", 1.0)
-    budget_anneal_shape = config["reward"].get("budget_anneal_shape", "linear")
-    max_steps_cfg = config.get("max_steps", 5000)
-    if reward_mode == "floor" and accelerator.is_main_process:
-        print(
-            f"[train] reward_mode=floor (quality_penalty={quality_penalty}, "
-            f"lambda_compression={lambda_c}); needs per-example f1_ref/em_ref on the "
-            "train set — examples without them leave the quality floor inactive."
-        )
-    if reward_mode == "budget" and accelerator.is_main_process:
-        budget_desc = (
-            f"budget_ratio τ: {budget_start}→{budget_end} ({budget_anneal_shape} anneal "
-            f"over first {budget_anneal_end_ratio:.0%} of {max_steps_cfg} steps)"
-            if budget_anneal else f"budget_ratio={budget_ratio} (static)"
-        )
-        print(
-            f"[train] reward_mode=budget ({budget_desc}, r_0={r_0}, "
-            f"penalty_slope={penalty_slope}, compress_bonus={compress_bonus}, "
-            f"gate_metric={gate_metric}); compress_bonus=0 → pure B. "
-            + ("gate_metric=ref → per-example f1_ref from the step-0 train pass."
-               if compress_bonus > 0 and gate_metric == "ref" else "")
-        )
     rollout_bs = config.get("rollout_batch_size", 64)
     passage_bs = config.get("update_batch_size", 32)
     # Sampling temperature for training rollouts (>1 flattens SFT-saturated logits
@@ -722,10 +581,9 @@ def train(config: dict):
     num_procs = accelerator.num_processes
     rank = accelerator.process_index
 
-    # Per-rank shard sizes: distribute the rollouts as evenly as possible. With
-    # RLOO each of the rollout_bs queries is expanded into `group_size` rollouts,
-    # so the batch actually sharded across ranks has rollout_bs * group_size items
-    # (group_size == 1 for the single-sample algorithms → unchanged behaviour).
+    # Per-rank shard sizes: distribute the rollouts as evenly as possible. Each of
+    # the rollout_bs queries is expanded into `group_size` rollouts, so the batch
+    # actually sharded across ranks has rollout_bs * group_size items.
     total_rollouts = rollout_bs * group_size
     base = total_rollouts // num_procs
     rem = total_rollouts % num_procs
@@ -746,29 +604,6 @@ def train(config: dict):
         )
         accelerator.wait_for_everyone()
 
-    # ---- Per-example SFT references for reward_mode="floor" (step 0) ----
-    # The floor reward defends each example's own SFT quality, so it needs the
-    # quality the SFT-warm-started compressor reaches per example — measured once
-    # here, before any update, keyed by query. Computed only in floor mode (legacy
-    # leaves train_refs empty → no extra pass). Independent of eval_before_train,
-    # which only covers the dev sets, not the train set the floor is keyed on.
-    # Computed for floor mode, and for budget mode only when its adaptive bonus is
-    # ref-gated (compress_bonus>0 and gate_metric="ref"). Otherwise skipped (empty map).
-    need_refs = reward_mode == "floor" or (
-        reward_mode == "budget" and compress_bonus > 0 and gate_metric == "ref"
-    )
-    train_refs: dict = {}
-    if need_refs:
-        accelerator.wait_for_everyone()
-        refs = compute_train_references(
-            accelerator.unwrap_model(compressor), tokenizer, reader, dataset,
-            max_seq_len, accelerator.device, accelerator, passage_batch_size=eval_bs,
-        )
-        if accelerator.is_main_process:
-            train_refs = refs or {}
-            print(f"[train] {reward_mode} reward: SFT references computed for {len(train_refs)} train examples")
-        accelerator.wait_for_everyone()
-
     # Cycle the dataset so training runs for the full max_steps even when it exceeds
     # one epoch (steps_per_epoch). Each pass re-iterates the loader, reshuffling via its
     # dedicated generator (seeded identically on every rank → per-rank sharding stays
@@ -784,7 +619,7 @@ def train(config: dict):
             continue
 
         # ---- Stage 1: Rollout — each rank processes its own shard (no gradient) ----
-        # Bug 3 fix: episode_buffer is manually sharded across ranks so each GPU
+        # episode_buffer is manually sharded across ranks so each GPU
         # processes a distinct subset instead of all ranks duplicating the full batch.
         #
         # RLOO: expand each query into `group_size` contiguous rollouts BEFORE
@@ -831,18 +666,6 @@ def train(config: dict):
         else:
             flat_reward_info = local_reward_info
 
-        # Per-step keep-ratio ceiling. global_step here is the pre-increment value
-        # (incremented after the update below), so the first step uses τ=budget_start.
-        # Identical on every rank (global_step is rank-synchronized).
-        budget_ratio_step = (
-            anneal_budget_ratio(
-                global_step, max_steps_cfg, budget_start, budget_end,
-                budget_anneal_end_ratio, budget_anneal_shape,
-            )
-            if (reward_mode == "budget" and budget_anneal)
-            else budget_ratio
-        )
-
         rewards_list = None
         reward_components = None  # main-process only; used for per-component logging
         if accelerator.is_main_process:
@@ -852,15 +675,8 @@ def train(config: dict):
             )
             reward_components = [
                 compute_reward_components(
-                    pred, d["answer"], d["selected"], d["total"], lambda_c, em_coef,
-                    gate_metric, reward_mode, quality_penalty,
-                    # floor / budget(ref-gate) mode: per-example SFT references from the
-                    # step-0 pass, keyed by query (else empty map → (0.0, 0.0), unused).
-                    *train_refs.get(d["query"], (0.0, 0.0)),
-                    # budget mode params (ignored by legacy/floor). budget_ratio_step
-                    # is the (optionally annealed) per-step τ ceiling.
-                    budget_ratio=budget_ratio_step, r_0=r_0,
-                    penalty_slope=penalty_slope, compress_bonus=compress_bonus,
+                    pred, d["answer"], d["selected"], d["total"],
+                    lambda_c, em_coef, gate_metric,
                 )
                 for pred, d in zip(predictions, flat_reward_info)
             ]
@@ -869,48 +685,37 @@ def train(config: dict):
         broadcast_object_list(container, from_process=0)
         rewards_list = container[0]
 
-        # ---- Global-batch baseline ----
-        # Advantages are computed once over the FULL rollout batch (all 64 rewards,
-        # available on every rank after the broadcast above), then sliced per rank.
-        # This is the key fix: the baseline is shared across ranks instead of each
-        # rank drifting with its own local-shard statistics.
+        # ---- RLOO baseline ----
+        # Advantages are computed once over the FULL rollout batch (available on
+        # every rank after the broadcast above), then sliced per rank — so every
+        # rank uses the same baseline instead of drifting with its own local-shard
+        # statistics. The baseline itself is per-query: leave-one-out within each
+        # contiguous group_size block.
         full_rewards = torch.tensor(rewards_list, device=accelerator.device)
-        if algo_name == "rloo":
-            # Per-query leave-one-out baseline over each contiguous group_size block.
-            full_advantages = compute_rloo_advantages(full_rewards, group_size)
-        else:
-            full_advantages = compute_advantages(
-                full_rewards, normalize=(algo_name == "reinforce_plus")
-            )
+        full_advantages = compute_rloo_advantages(full_rewards, group_size)
         my_advantages = full_advantages[rank_start:rank_start + shard_sizes[rank]]
 
         # ---- Stage 2: Update (with gradient) — each rank on its local episodes ----
-        # Only REINFORCE++ reuses a rollout for multiple (off-policy) epochs; vanilla
-        # REINFORCE and RLOO are single on-policy updates.
-        epochs = algo.epochs_per_rollout if algo_name == "reinforce_plus" else 1
-        last_loss = torch.tensor(0.0)
-        grad_norm = torch.tensor(0.0)
-        for _ in range(epochs):
-            compressor.train()
-            optimizer.zero_grad()
-            lp_batch, ref_lp_batch, mask_batch, ent_batch = _recompute_log_probs(
-                accelerator.unwrap_model(compressor), tokenizer, local_episodes,
-                max_seq_len, accelerator.device, passage_bs,
-                temperature=rollout_temperature,
-            )
-            ref = ref_lp_batch if algo_name == "reinforce_plus" else None
-            last_loss = algo.compute_loss(
-                lp_batch, my_advantages, mask_batch, ref_log_probs=ref, entropy=ent_batch
-            )
-            accelerator.backward(last_loss)
-            # Gradients now differ across ranks (different local episodes) →
-            # all_reduce correctly averages them into a full-batch gradient.
-            if num_procs > 1:
-                for p in accelerator.unwrap_model(compressor).parameters():
-                    if p.grad is not None:
-                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
-            grad_norm = accelerator.clip_grad_norm_(compressor.parameters(), config.get("gradient_clip", 1.0))
-            optimizer.step()
+        # RLOO is a single on-policy update per rollout.
+        compressor.train()
+        optimizer.zero_grad()
+        lp_batch, mask_batch, ent_batch = _recompute_log_probs(
+            accelerator.unwrap_model(compressor), tokenizer, local_episodes,
+            max_seq_len, accelerator.device, passage_bs,
+            temperature=rollout_temperature,
+        )
+        last_loss = algo.compute_loss(
+            lp_batch, my_advantages, mask_batch, entropy=ent_batch
+        )
+        accelerator.backward(last_loss)
+        # Gradients now differ across ranks (different local episodes) →
+        # all_reduce correctly averages them into a full-batch gradient.
+        if num_procs > 1:
+            for p in accelerator.unwrap_model(compressor).parameters():
+                if p.grad is not None:
+                    dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
+        grad_norm = accelerator.clip_grad_norm_(compressor.parameters(), config.get("gradient_clip", 1.0))
+        optimizer.step()
 
         global_step += 1
         if scheduler is not None:
@@ -936,10 +741,8 @@ def train(config: dict):
             # group_size samples collapse to the same reward, the leave-one-out
             # advantage is ~0 and there is no gradient. Logging the mean within-group
             # std makes that failure mode visible (≈0 → policy not exploring).
-            group_std = None
-            if algo_name == "rloo":
-                group_std = full_rewards.view(-1, group_size).std(dim=1).mean().item()
-            group_std_str = f" | group_std={group_std:.4f}" if group_std is not None else ""
+            group_std = full_rewards.view(-1, group_size).std(dim=1).mean().item()
+            group_std_str = f" | group_std={group_std:.4f}"
             # Continuous epoch: distinct queries consumed (global_step * rollout_bs)
             # over the dataset size — each step pulls exactly rollout_bs episodes.
             epoch = global_step * rollout_bs / max(dataset_size, 1)
@@ -964,10 +767,7 @@ def train(config: dict):
                     "train/epoch": epoch,
                     "train/global_step": global_step,
                 }
-                if group_std is not None:
-                    log_dict["reward/group_std"] = group_std
-                if reward_mode == "budget":
-                    log_dict["reward/budget_ratio"] = budget_ratio_step
+                log_dict["reward/group_std"] = group_std
                 wandb.log(
                     log_dict,
                     step=global_step,
@@ -1045,11 +845,7 @@ if __name__ == "__main__":
     setproctitle.setproctitle("lean-rl")
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
-    parser.add_argument("--algorithm", choices=["reinforce", "reinforce_plus"], default=None,
-                        help="Override algorithm from config")
     args = parser.parse_args()
     with open(args.config) as f:
         config = yaml.safe_load(f)
-    if args.algorithm:
-        config["algorithm"] = args.algorithm
     train(config)

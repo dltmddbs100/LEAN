@@ -1,23 +1,5 @@
+"""Text helpers shared by the SFT and RL datasets."""
 from typing import List
-import spacy
-
-_nlp = None
-
-
-def _get_nlp():
-    global _nlp
-    if _nlp is None:
-        _nlp = spacy.load("en_core_web_sm", disable=["ner", "tagger", "parser", "lemmatizer"])
-        _nlp.enable_pipe("senter")
-    return _nlp
-
-
-def split_sentences(text: str) -> List[str]:
-    if not text or not text.strip():
-        return []
-    nlp = _get_nlp()
-    doc = nlp(text)
-    return [sent.text.strip() for sent in doc.sents if sent.text.strip()]
 
 
 def prepend_title(sentences: List[str], title: str) -> List[str]:

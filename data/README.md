@@ -34,7 +34,7 @@ One line per passage:
 ```
 
 - `sentences[0]` carries the passage title folded in as `"{title}\n{first sentence}"`.
-  This is what `src/utils/sentence_split.py:prepend_title` produces, and the RL data
+  This is what `src/utils/text.py:prepend_title` produces, and the RL data
   uses the same convention — keep it consistent or the two stages see different inputs.
 - `labels[i] = 1` iff sentence `i` is a supporting fact for `query`. `len(labels)` must
   equal `len(sentences)`.
@@ -68,8 +68,12 @@ One line per episode:
 ```
 
 - `passages` is a list of passages, each already **sentence-split offline** — the loader
-  (`src/rl/dataset.py:load_presplit_episodes`) is a plain JSON parse with no spaCy call,
-  which matters because splitting 118k episodes at startup is the init bottleneck.
+  (`src/rl/dataset.py:load_presplit_episodes`) is a plain JSON parse, which matters
+  because splitting 118k episodes at startup is otherwise the init bottleneck. The
+  reference files were split with spaCy `en_core_web_sm` using only the `senter` pipe
+  (`ner`/`tagger`/`parser`/`lemmatizer` disabled), then title-folded with
+  `src/utils/text.py:prepend_title`. Any sentence splitter works as long as it is
+  applied consistently across both training stages.
 - `answer` is the list of accepted gold strings; EM/F1 reduce with `max` over the list.
 - The bundled file has 5 passages per episode (top-5 retrieval).
 

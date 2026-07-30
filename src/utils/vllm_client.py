@@ -20,7 +20,7 @@ class VLLMReader:
     """HTTP client for a standalone vLLM OpenAI-compatible server.
 
     The reader runs as a *separate process* (`vllm serve` / api_server) launched
-    by the run script, not in-process. This is the key fix for the RL hang:
+    by the run script, not in-process. This is what avoids the RL hang:
     instantiating vLLM inside a rank-0 training process deadlocks because that
     process already holds an initialized ``torch.distributed`` group (world_size
     = num_processes). vLLM then reuses that group and calls ``new_group()``,

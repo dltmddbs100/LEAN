@@ -2,7 +2,6 @@
 # Install torch first, from the CUDA 12.4 index:
 #   pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
 #   pip install -r requirements-sft.txt
-#   python -m spacy download en_core_web_sm
 torch==2.6.0
 transformers==4.57.6
 accelerate==1.13.0
@@ -10,7 +9,6 @@ datasets==5.0.0
 huggingface-hub==0.36.2
 numpy==2.4.6
 scikit-learn==1.9.0
-spacy==3.8.14
 regex
 requests
 pyyaml==6.0.3

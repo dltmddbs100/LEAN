@@ -8,12 +8,10 @@
 # i.e. the final checkpoint is `outputs/checkpoints/lean-base-sft/checkpoint-707`.
 
 model_name: answerdotai/ModernBERT-base
-pooling: attention      # mean | attention. attention = learned saliency pooling:
-                        # per-sentence masked softmax over q·h_i/sqrt(H)
-pooling_num_heads: 8    # multi-head: H(768) = 8 x 96 slices, per-head query +
-                        # out_proj (Linear 768->768, identity-init). q zero-init +
-                        # identity out_proj => step 0 is exactly mean pooling.
-                        # Adds ~0.59M params.
+pooling_num_heads: 8    # multi-head attention pooling: H(768) = 8 x 96 slices,
+                        # per-head query + out_proj (Linear 768->768, identity-init).
+                        # q zero-init + identity out_proj => step 0 is exactly mean
+                        # pooling. Adds ~0.59M params.
 run_name: lean-base-sft
 
 # One line per passage: {"query": str, "sentences": [str], "labels": [0|1]}
