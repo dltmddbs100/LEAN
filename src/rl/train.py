@@ -365,7 +365,7 @@ def train(config: dict):
 
     if use_wandb and accelerator.is_main_process:
         wandb.init(
-            project=os.environ.get("WANDB_PROJECT", "Compress"),
+            project=os.environ.get("WANDB_PROJECT", "LEAN"),
             name=run_name,
             config=config,
         )
