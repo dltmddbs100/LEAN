@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Training artifacts
+outputs/checkpoints/*
+!outputs/checkpoints/.gitkeep
+logs/*
+!logs/.gitkeep
+wandb/
+*.log
+
+# Local environments / caches
+.venv/
+venv/
+.hf_cache/
+.env

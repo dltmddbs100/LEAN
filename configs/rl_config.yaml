@@ -1,0 +1,146 @@
+# RL fine-tuning of the sentence compressor with RLOO against a frozen LLM reader.
+#
+#   bash scripts/run_rl.sh
+#
+# scripts/run_rl.sh reads the reader_* keys below to launch the standalone vLLM
+# server, so this file is the single source of truth for both the trainer and the
+# reader. Final policy is written to {output_dir}/last.
+
+# ---------------------------------------------------------------------------
+# Policy initialization
+# ---------------------------------------------------------------------------
+# The SFT checkpoint to warm-start from. 707 = final step of the reference 1-epoch
+# SFT run on the FULL train set (361,788 samples / (128 x 4 GPUs) = 707 steps).
+# If you ran SFT on the bundled data sample, the step count differs — point this at
+# whichever `checkpoint-{N}` scripts/run_sft.sh actually produced.
+model_path: outputs/checkpoints/lean-base-sft/checkpoint-707
+
+# ---------------------------------------------------------------------------
+# Reader (frozen). Served by scripts/run_rl.sh as a standalone vLLM process, NOT
+# in-process: a separate process carries no torch.distributed state and therefore
+# cannot deadlock against the accelerate process group.
+# ---------------------------------------------------------------------------
+reader_model: meta-llama/Llama-3.1-8B-Instruct
+reader_gpu: 3                       # physical GPU the vLLM server runs on
+reader_gpu_memory_utilization: 0.9
+reader_host: 127.0.0.1
+reader_port: 8001
+
+# ---------------------------------------------------------------------------
+# Algorithm
+# ---------------------------------------------------------------------------
+algorithm: rloo   # reinforce | reinforce_plus | rloo
+run_name: lean-base-rl
+
+reinforce:
+  baseline: global_batch   # advantage = reward - mean(full rollout batch); single sample per question
+
+reinforce_plus:
+  normalize_advantage: true
+  epochs_per_rollout: 4
+
+rloo:
+  # Independent rollouts per query. Each sample's advantage is its reward minus the
+  # mean reward of the OTHER samples in the same query's group (leave-one-out),
+  # giving a per-query baseline that cancels question-difficulty variance.
+  # Total rollouts per step = rollout_batch_size * group_size, so keep their product
+  # steady when tuning either (here 16 * 8 = 128). Needs group_size >= 2.
+  group_size: 8
+
+# ---------------------------------------------------------------------------
+# Reward
+# ---------------------------------------------------------------------------
+reward:
+  reward_mode: legacy        # legacy | floor.
+                             # legacy = f1 + em_coef*em - lambda*(selected/total)*gate (gate_metric below).
+                             # floor  = SFT-reference quality floor (see src/rl/reward.py):
+                             #   reward = quality_penalty*min(f1 - f1_ref, 0)
+                             #          + quality_penalty*em_coef*min(em - em_ref, 0)
+                             #          - lambda_compression*(selected/total)
+                             #   Quality is a one-sided constraint (no bonus above ref), compression penalty
+                             #   always on -> the only reward-increasing direction is "shrink ratio while
+                             #   keeping quality >= SFT ref". gate_metric is ignored in this mode.
+  quality_penalty: 1.0       # floor mode only: weight on the below-ref quality drop. Larger = steeper floor.
+  lambda_compression: 1.0    # reward = f1 + em_coef*em - lambda * (selected/total) * gate
+  em_coef: 1.0               # exact-match bonus on top of dense f1 (0 = f1-only). EM is binary,
+                             # so keep it modest; f1 stays the primary signal.
+  gate_metric: f1sq          # legacy mode only. Soft quality gate on the compression penalty:
+                             # none | f1 | f1sq | em. `none` = ungated. The others multiply the
+                             # -lambda*ratio term by answer quality, so compression is only rewarded
+                             # when the answer stays (partially) correct. This converts the linear
+                             # f1<->ratio trade-off into a quality-conditioned one and prevents the
+                             # "drop everything once f1 saturates" collapse. No clipping.
+  # NOTE: the keys below are NOT wired into RLOO (only ReinforcePlusAlgorithm has a KL
+  # term, and it uses a hardcoded coefficient against the rollout policy, not an SFT
+  # reference). Left here as placeholders; they currently have no effect.
+  use_kl_penalty: false
+  kl_coef: 0.01
+  kl_estimator: k1           # k1 | k2 | k3
+
+# ---------------------------------------------------------------------------
+# Training data
+# ---------------------------------------------------------------------------
+# One line per episode: {"query": str, "answer": [str], "passages": [[str]]},
+# where passages are retrieved top-5 contexts already sentence-split offline.
+# Training on the RETRIEVED distribution (the answer is present in context only
+# ~50-60% of episodes) rather than gold context is deliberate: it matches what the
+# policy sees at inference time. Leave unset/empty to fall back to the gold-context
+# HotpotQARLDataset built from HuggingFace.
+train_data_path: data/rl/hotpotqa_nq_train.jsonl
+train_num_samples: -1        # episodes to use from train_data_path (-1 = whole file)
+
+# ---------------------------------------------------------------------------
+# Optimization
+# ---------------------------------------------------------------------------
+rollout_batch_size: 16       # distinct queries per step; RLOO expands each into group_size rollouts (16*8=128)
+update_batch_size: 64        # passages per forward during the gradient update
+rollout_temperature: 3.0     # sampling temperature during training rollouts (>1 softens saturated
+                             # post-SFT logits -> more exploration). Applied identically to sampling
+                             # and to the loss log_probs; greedy eval is unaffected.
+entropy_coef: 0              # entropy bonus (loss -= coef * H[pi]); 0 = disabled. Too large pushes
+                             # keep/drop toward 50:50 and blocks convergence.
+learning_rate: 5.0e-6
+lr_scheduler: cosine         # constant | cosine. constant = fixed LR. cosine = linear warmup then
+                             # cosine decay to ~0 over the run; used here because a constant LR peaks
+                             # mid-training and then degrades once entropy/group_std collapse, while a
+                             # decaying LR lets the policy settle at that optimum.
+warmup_ratio: 0.05           # linear warmup as a fraction of total steps (cosine only; 0 = none)
+max_steps: 10000
+gradient_clip: 1.0
+
+save_steps: 500              # checkpoint every N steps
+
+# ---------------------------------------------------------------------------
+# Held-out eval — DISABLED in this release (no dev split is bundled).
+# ---------------------------------------------------------------------------
+# With eval_steps: 0 the trainer skips loading any dev set and never calls the
+# reader for evaluation. {output_dir}/last is still written at the end of training,
+# and {output_dir}/best falls back to the same final weights.
+#
+# To re-enable: set eval_steps > 0 and uncomment the block below, pointing each
+# entry at a `dev_presplit_top{k}.jsonl` in the same episode schema as the train
+# file. Each dev set is evaluated and logged independently under
+# eval/{name}/top{k}_..., and `best/` selects on the mean of best_metric across sets.
+# An optional ctxdep_path (a subset of the dev set whose questions the reader cannot
+# answer from parametric knowledge alone) additionally aggregates
+# eval/{name}/top{k}_ctxdep_* at no extra reader cost.
+eval_steps: 0
+eval_before_train: false
+# eval_datasets:
+#   - name: hotpotqa
+#     path: data/rl/dev/hotpotqa_dev_top5.jsonl
+#     ctxdep_path: data/rl/dev/hotpotqa_dev_top5_ctxdep.jsonl
+#   - name: nq
+#     path: data/rl/dev/nq_dev_top5.jsonl
+#     ctxdep_path: data/rl/dev/nq_dev_top5_ctxdep.jsonl
+# best_metric: f1            # f1 | em | ctxdep_f1 | ctxdep_em
+# eval_num_samples: -1       # examples per eval pass (-1 = whole file)
+# eval_batch_size: 128       # passages per forward during eval rollout (-1 = all at once)
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+output_dir: outputs/checkpoints/lean-base-rl
+mixed_precision: bf16
+seed: 42
+report_to: wandb           # wandb | none
