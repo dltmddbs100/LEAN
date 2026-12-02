@@ -4,7 +4,7 @@
 
 <!-- TODO: once the paper is out, set the arXiv ID in the arXiv badge and replace every "#" link below with the paper URL. -->
 
-[![Conference](https://img.shields.io/badge/AAAI_2027-grey.svg?style=flat)](https://aaai.org/conference/aaai/aaai-27/)
+[![Conference](https://img.shields.io/badge/%F0%9F%87%A8%F0%9F%87%A6%20AAAI_2027-grey.svg?style=flat)](https://aaai.org/conference/aaai/aaai-27/)
 [![arXiv](https://img.shields.io/badge/arXiv-coming_soon-B31B1B.svg)](#)
 [![License: MIT](https://img.shields.io/badge/Code-MIT-green.svg)](LICENSE)
 [![LEAN-base](https://img.shields.io/badge/%F0%9F%A4%97%20Model-LEAN--base-yellow.svg)](https://huggingface.co/nlpai-lab/LEAN-base)
