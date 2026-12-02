@@ -13,23 +13,19 @@ def compute_reward_components(
     gold: Golds,
     selected_sents: int,
     total_sents: int,
-    lambda_compression: float = 0.1,
-    em_coef: float = 0.0,
-    gate_metric: str = "none",
+    gate_metric: str = "f1sq",
 ) -> dict[str, float]:
     """Return the reward together with its components.
 
     ``em`` is the FiD-style exact match (0/1, max over the gold list) — a sharper
     bonus on top of the dense f1 that drives credit assignment. It is binary, so it
-    adds no within-group RLOO signal when a group shares the same em; keep em_coef
-    modest.
+    adds no within-group RLOO signal when a group shares the same em.
 
     ``gate_metric`` gates the compression term on answer quality, so compressing is
     only rewarded while the answer stays correct:
       "none" → 1.0        "f1" → token-f1 (dense, partial credit)
       "em"   → exact match (sparse)
-      "f1sq" → token-f1², steeper: ~0.16 at f1=0.4, so the penalty is ~6x weaker
-               than ungated — scale lambda_compression up to match.
+      "f1sq" → token-f1², steeper: ~0.16 at f1=0.4
     No clipping is needed (f1 ∈ [0,1], em ∈ {0,1}); at quality 0 the penalty
     vanishes, so breaking the answer to compress pays nothing.
 
@@ -50,5 +46,5 @@ def compute_reward_components(
         gate = 1.0
     else:
         raise ValueError(f"unknown gate_metric {gate_metric!r} (expected none|f1|f1sq|em)")
-    reward = f1 + em_coef * em - lambda_compression * compression_ratio * gate
+    reward = f1 + em - compression_ratio * gate
     return {"reward": reward, "f1": f1, "em": em, "compression_ratio": compression_ratio}

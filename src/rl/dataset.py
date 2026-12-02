@@ -8,9 +8,9 @@ from src.utils.text import prepend_title
 
 class HotpotQARLDataset(Dataset):
     """Episode-level: one episode = one question + all context passages."""
-    def __init__(self, split: str = "train"):
+    def __init__(self):
         from datasets import load_dataset
-        raw = load_dataset("hotpotqa/hotpot_qa", "fullwiki", split=split)
+        raw = load_dataset("hotpotqa/hotpot_qa", "fullwiki", split="train")
         self.episodes = [
             {
                 "query": item["question"],

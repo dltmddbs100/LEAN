@@ -1,4 +1,4 @@
-# LEAN — Query-Aware Extractive Context Compression
+# LEAN: Lightweight Evidence Extraction for Advanced Context Compression through Goal-aligned Training
 
 Training code for a sentence-level extractive context compressor for
 retrieval-augmented generation. Given a question and its retrieved passages, the model
@@ -49,10 +49,6 @@ bash scripts/run_sft.sh
 Writes `outputs/checkpoints/lean-base-sft/checkpoint-{N}/`. On the full train set
 (361,788 passages, 4 GPUs x per-device batch 128 = effective 512) one epoch is 707
 steps, so the final checkpoint is `checkpoint-707`.
-
-Held-out eval is off (`eval_steps: 0`) since no validation split is bundled. Set
-`eval_steps > 0` to evaluate against HuggingFace `hotpot_qa` (fullwiki) `validation`;
-that path also writes a best-F1 checkpoint to `best/`.
 
 ### Stage 2 — RL
 
@@ -109,18 +105,19 @@ action per sentence at temperature 3.0; kept sentences form the compressed conte
 reader answers from. The reward is
 
 ```
-reward = f1 + em_coef · em − λ · (kept / total) · gate,   gate = f1²
+reward = f1 + em − (kept / total) · gate,   gate = f1²
 ```
 
-with `em_coef = 1.0`, `λ = 1.0`. Ungated, the quality/length trade-off is linear and the
-policy's best move once F1 saturates is to drop everything. Gating on `f1²` means
-compression only pays to the extent the answer survives: forgiving at mid F1, biting
-only once quality is high.
+Ungated, the quality/length trade-off is linear and the policy's best move once F1
+saturates is to drop everything. Gating on `f1²` means compression only pays to the
+extent the answer survives: forgiving at mid F1, biting only once quality is high.
 
 Advantages come from RLOO — 8 rollouts per query, each scored against the mean of the
 other 7. The per-query baseline cancels question difficulty, which otherwise dominates
-the variance since many questions are unanswerable from the retrieved context. At
-`rollout_batch_size: 16` a step is 128 rollouts.
+the variance since many questions are unanswerable from the retrieved context. An
+episode's log-probability is averaged over its sentences. Each step makes one gradient
+update on `rollout_batch_size` × `group_size` = 16 × 8 = 128 rollouts, the effective
+RLOO batch; `update_batch_size` only sets how many passages go through each forward.
 
 The LR follows a cosine schedule with 5% warmup; under a constant LR the policy peaks
 mid-training and then degrades as entropy and within-group reward std collapse.
@@ -144,12 +141,6 @@ data/         samples of both training files (see data/README.md)
 `src/utils/qa_metrics.py` reproduces the SQuAD-style `normalize_answer` and EM/F1
 scorers from [FiD](https://github.com/facebookresearch/FiD), so numbers are comparable
 to that line of work.
-
-## Scope
-
-Training only. Retrieval and index construction, the offline context-dependence
-filtering, and end-to-end evaluation against baseline compressors are not included; the
-bundled data files are the output of those preprocessing steps.
 
 ## License
 

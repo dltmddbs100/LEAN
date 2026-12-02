@@ -88,7 +88,6 @@ class HotpotQASFTDataset(Dataset):
     def __init__(
         self,
         tokenizer: PreTrainedTokenizer,
-        split: str = "train",
         max_seq_len: int = 512,
         data_path: str | None = None,
     ):
@@ -102,7 +101,7 @@ class HotpotQASFTDataset(Dataset):
             self.samples = self._load_samples(data_path)
         else:
             from datasets import load_dataset
-            raw = load_dataset("hotpotqa/hotpot_qa", "fullwiki", split=split)
+            raw = load_dataset("hotpotqa/hotpot_qa", "fullwiki", split="train")
             self.samples = self._build_samples(raw)
 
     @staticmethod

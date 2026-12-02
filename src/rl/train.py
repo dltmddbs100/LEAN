@@ -123,7 +123,6 @@ def run_eval(
     episodes: List[dict],
     max_seq_len: int,
     device,
-    lambda_c: float,
     accelerator,
     passage_batch_size: int = 32,
     reader_chunk: int = 64,
@@ -204,16 +203,14 @@ def run_eval(
         preds.extend(reader.batch_generate(queries[i:i + reader_chunk], contexts[i:i + reader_chunk]))
 
     comps = [
-        compute_reward_components(p, d["answer"], d["selected"], d["total"], lambda_c)
+        compute_reward_components(p, d["answer"], d["selected"], d["total"])
         for p, d in zip(preds, flat_info)
     ]
     n = max(len(comps), 1)
     avg_f1 = sum(c["f1"] for c in comps) / n
     avg_compression = sum(c["compression_ratio"] for c in comps) / n
-    # EM is reported independently of em_coef: compute_reward_components always
-    # returns the FiD-style exact match in c["em"] (em_coef only scales its
-    # contribution to the reward, which eval doesn't consume). Eval here passes no
-    # em_coef, so the reported metric is the raw EM regardless of the train setting.
+    # Eval reports f1/em/compression only; the reward scalar the same call returns
+    # (and hence the gate) is not consumed here.
     avg_em = sum(c["em"] for c in comps) / n
 
     # ---- Context-dependent subset metrics (one reader pass, two aggregations) ----
@@ -293,22 +290,6 @@ def _log_eval(
             )
 
 
-def _select_metric(name: str, eval_f1: float, eval_em: float, ctx: dict | None) -> float:
-    """Scalar that `best/` selection maximizes, chosen by config ``best_metric``.
-
-    Supported: ``f1``/``em`` (full eval set) and ``ctxdep_f1``/``ctxdep_em``
-    (context-dependent subset). A ctxdep_* choice falls back to its full-set
-    counterpart when no ctxdep subset is configured (ctx is None).
-    """
-    table = {"f1": eval_f1, "em": eval_em}
-    if ctx is not None:
-        table["ctxdep_f1"] = ctx["f1"]
-        table["ctxdep_em"] = ctx["em"]
-    if name in table:
-        return table[name]
-    return table.get(name.replace("ctxdep_", ""), eval_f1)
-
-
 def _evaluate_all(
     eval_sets: list,
     compressor,
@@ -316,41 +297,27 @@ def _evaluate_all(
     reader,
     max_seq_len: int,
     device,
-    lambda_c: float,
     accelerator,
     eval_bs: int,
     step: int,
     use_wandb: bool,
-    best_metric: str,
     tag: str = "",
 ):
     """Eval over EVERY dev set in ``eval_sets``, each measured + wandb-logged
-    independently (namespaced ``eval/{name}/...``), returning the aggregate
-    selection scalar (mean of ``best_metric`` across sets) on the main process and
-    ``None`` elsewhere.
+    independently (namespaced ``eval/{name}/...``).
 
     All ranks MUST call this: every per-dataset ``run_eval`` is a sharded collective
     (rollout split across ranks, gathered to main), so the loop is balanced.
     """
-    sel_values = []
     for es in eval_sets:
         f1, em, comp, ctx = run_eval(
             compressor, tokenizer, reader, es["episodes"], max_seq_len, device,
-            lambda_c, accelerator, passage_batch_size=eval_bs,
+            accelerator, passage_batch_size=eval_bs,
             ctxdep_keys=es["ctxdep_keys"],
         )
         if accelerator.is_main_process:
             _log_eval(step, es["top_k"], f1, em, comp, use_wandb,
                       tag=tag, ctx=ctx, name=es["name"])
-            sel_values.append(_select_metric(best_metric, f1, em, ctx))
-    if not accelerator.is_main_process:
-        return None
-    agg = sum(sel_values) / len(sel_values) if sel_values else -1.0
-    # With >1 dev set, also log the aggregate best/ maximizes so the dashboard shows
-    # the exact selection signal (single-set runs already log it as eval/{...}).
-    if use_wandb and len(eval_sets) > 1:
-        wandb.log({f"eval/mean_{best_metric}": agg}, step=step)
-    return agg
 
 
 def train(config: dict):
@@ -388,7 +355,7 @@ def train(config: dict):
         if accelerator.is_main_process:
             print(f"[train] {len(dataset)} retrieved presplit episodes from {train_data_path}")
     else:
-        dataset = HotpotQARLDataset(split="train")
+        dataset = HotpotQARLDataset()
         if accelerator.is_main_process:
             print(f"[train] {len(dataset)} gold-context HotpotQA episodes (train split)")
     # Dedicated, seed-stable generator for the shuffle so it is (a) identical across
@@ -422,8 +389,7 @@ def train(config: dict):
     #
     # New-style multi-dataset: a list under ``eval_datasets``, each
     # ``{name, path, ctxdep_path}`` — every set is evaluated and wandb-logged
-    # INDEPENDENTLY (namespaced ``eval/{name}/...``), and best/ selects on the mean
-    # of ``best_metric`` across sets. Back-compat: if ``eval_datasets`` is unset,
+    # INDEPENDENTLY (namespaced ``eval/{name}/...``). If ``eval_datasets`` is unset,
     # fall back to the single ``eval_data_path`` / ``eval_ctxdep_path`` as one
     # unnamed set (keys stay ``eval/top{k}_...``, identical to the old behaviour).
     eval_dataset_cfgs = config.get("eval_datasets")
@@ -500,13 +466,10 @@ def train(config: dict):
     output_dir = Path(config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    lambda_c = config["reward"]["lambda_compression"]
-    # Optional exact-match bonus on top of the dense f1 reward (0 = f1-only).
-    em_coef = config["reward"].get("em_coef", 0.0)
-    # Soft quality gate on the compression penalty: none|f1|em (see reward.py).
-    # "none" keeps the original ungated penalty; f1/em only reward compression
-    # when the answer is (partially) correct, preventing the f1-saturated collapse.
-    gate_metric = config["reward"].get("gate_metric", "none")
+    # Soft quality gate on the compression penalty: none|f1|f1sq|em (see reward.py).
+    # "none" leaves the penalty ungated; the others only reward compression when the
+    # answer is (partially) correct, preventing the f1-saturated collapse.
+    gate_metric = config["reward"].get("gate_metric", "f1sq")
     rollout_bs = config.get("rollout_batch_size", 64)
     passage_bs = config.get("update_batch_size", 32)
     # Sampling temperature for training rollouts (>1 flattens SFT-saturated logits
@@ -518,15 +481,10 @@ def train(config: dict):
     eval_bs = config.get("eval_batch_size", passage_bs)
     max_seq_len = 512
 
-    # ---- Optional LR schedule (config-toggleable; default reproduces the original
-    # constant-LR runs) ----
-    # The earlier constant-LR runs (ungated and gatef1) both peaked mid-training
-    # (~step 2400 ≈ baseline ctxdep_f1) then degraded over the back half: once
-    # entropy/group_std collapsed, the fixed 5e-6 LR kept lurching the policy off the
-    # good region (occasional grad_norm 2-4 jolts on the few non-degenerate groups).
-    # A warmup→cosine decay to ~0 lets it settle near that mid-training optimum.
-    # lr_scheduler=constant → scheduler is None → byte-for-byte the old behaviour, so
-    # the pre-schedule runs stay reproducible.
+    # ---- Optional LR schedule ----
+    # A constant LR peaks mid-training then degrades as entropy and within-group
+    # reward std collapse; a warmup→cosine decay lets the policy settle.
+    # lr_scheduler=constant → scheduler is None.
     lr_scheduler_type = config.get("lr_scheduler", "constant")
     warmup_ratio = config.get("warmup_ratio", 0.0)
     # The training loop runs for the full max_steps, cycling the (reshuffled) dataset
@@ -550,31 +508,8 @@ def train(config: dict):
         raise ValueError(f"unknown lr_scheduler {lr_scheduler_type!r} (expected constant|cosine)")
 
     global_step = 0
-    best_eval_f1 = -1.0   # main-process only; tracks the best value of best_metric
-    # Which eval metric `best/` is selected on (see _select_metric). Default to the
-    # context-dependent f1 — the signal compression actually moves — falling back to
-    # full-set f1 when no ctxdep subset is configured.
-    best_metric = config.get("best_metric", "ctxdep_f1")
-    if accelerator.is_main_process:
-        if eval_steps > 0:
-            sel_scope = "mean over dev sets" if len(eval_sets) > 1 else "single dev set"
-            print(f"[eval] best/ checkpoint selected by: {best_metric} ({sel_scope})")
-        else:
-            print("[eval] held-out eval disabled (eval_steps=0); best/ will mirror last/")
-
-    def _maybe_save_best(agg: float | None, step: int):
-        """Main-process best/ checkpoint write (agg is None on non-main → no-op)."""
-        nonlocal best_eval_f1
-        if agg is None or agg <= best_eval_f1:
-            return
-        best_eval_f1 = agg
-        best_path = output_dir / "best"
-        best_path.mkdir(exist_ok=True)
-        m = accelerator.unwrap_model(compressor)
-        m.encoder.save_pretrained(best_path)
-        m.save_head(best_path)  # classifier + pooling (attn_query) + pooling_config.json
-        tokenizer.save_pretrained(best_path)
-        print(f"  [eval] new best ({best_metric}={best_eval_f1:.4f}) -> {best_path}")
+    if accelerator.is_main_process and eval_steps == 0:
+        print("[eval] held-out eval disabled (eval_steps=0)")
 
     episode_buffer = []
 
@@ -591,16 +526,15 @@ def train(config: dict):
     rank_start = sum(shard_sizes[:rank])
 
     # ---- Baseline eval before any training (step 0) ----
-    # Measures the SFT-warm-started policy for reference only — no checkpoint is
-    # written here; `best/` is owned by the in-loop eval. ALL ranks call run_eval
-    # (the rollout is sharded + gathered); only main has the metrics afterward.
-    # Skippable via eval_before_train (the in-loop eval still runs regardless).
+    # Measures the SFT-warm-started policy for reference only. ALL ranks call
+    # run_eval (the rollout is sharded + gathered); only main has the metrics
+    # afterward. Skippable via eval_before_train (the in-loop eval still runs).
     if eval_steps > 0 and eval_before_train:
         accelerator.wait_for_everyone()
         _evaluate_all(
             eval_sets, accelerator.unwrap_model(compressor), tokenizer, reader,
-            max_seq_len, accelerator.device, lambda_c, accelerator, eval_bs,
-            0, use_wandb, best_metric, tag="baseline",
+            max_seq_len, accelerator.device, accelerator, eval_bs,
+            0, use_wandb, tag="baseline",
         )
         accelerator.wait_for_everyone()
 
@@ -675,8 +609,7 @@ def train(config: dict):
             )
             reward_components = [
                 compute_reward_components(
-                    pred, d["answer"], d["selected"], d["total"],
-                    lambda_c, em_coef, gate_metric,
+                    pred, d["answer"], d["selected"], d["total"], gate_metric,
                 )
                 for pred, d in zip(predictions, flat_reward_info)
             ]
@@ -779,20 +712,18 @@ def train(config: dict):
             m.save_head(save_path)  # classifier + pooling (attn_query) + pooling_config.json
             tokenizer.save_pretrained(save_path)
 
-        # ---- Held-out eval + best-checkpoint selection ----
+        # ---- Held-out eval ----
         # The condition is evaluated identically on every rank (global_step and
         # eval_steps are replicated), so all ranks reach the barriers together.
         # ALL ranks call run_eval (rollout is sharded + gathered); only main holds
-        # the metrics afterward and owns checkpoint selection.
+        # the metrics afterward.
         if eval_steps > 0 and global_step % eval_steps == 0:
             accelerator.wait_for_everyone()
-            agg = _evaluate_all(
+            _evaluate_all(
                 eval_sets, accelerator.unwrap_model(compressor), tokenizer, reader,
-                max_seq_len, accelerator.device, lambda_c, accelerator, eval_bs,
-                global_step, use_wandb, best_metric,
+                max_seq_len, accelerator.device, accelerator, eval_bs,
+                global_step, use_wandb,
             )
-            if accelerator.is_main_process:
-                _maybe_save_best(agg, global_step)
             accelerator.wait_for_everyone()
 
         if global_step >= config.get("max_steps", 5000):
@@ -802,23 +733,19 @@ def train(config: dict):
     # The in-loop eval only fires on multiples of eval_steps, so when training stops
     # on a step that isn't such a multiple (max_steps not divisible by eval_steps, or
     # the dataset is exhausted first) the final policy is never measured. Run one more
-    # eval here so the last step is logged too, mirroring the in-loop eval (including
-    # best-checkpoint selection). Skip it when the last step already hit the in-loop
-    # eval to avoid double-evaluating. ALL ranks call run_eval (rollout is sharded +
-    # gathered); only main holds the metrics and owns checkpoint selection.
+    # eval here so the last step is logged too, mirroring the in-loop eval. Skip it
+    # when the last step already hit the in-loop eval to avoid double-evaluating. ALL
+    # ranks call run_eval (rollout is sharded + gathered); only main holds the metrics.
     if eval_steps > 0 and global_step > 0 and global_step % eval_steps != 0:
         accelerator.wait_for_everyone()
-        agg = _evaluate_all(
+        _evaluate_all(
             eval_sets, accelerator.unwrap_model(compressor), tokenizer, reader,
-            max_seq_len, accelerator.device, lambda_c, accelerator, eval_bs,
-            global_step, use_wandb, best_metric, tag="final",
+            max_seq_len, accelerator.device, accelerator, eval_bs,
+            global_step, use_wandb, tag="final",
         )
-        if accelerator.is_main_process:
-            _maybe_save_best(agg, global_step)
         accelerator.wait_for_everyone()
 
-    # Save final checkpoint as `last/`. `best/` is owned by the eval loop above
-    # (the eval-selected checkpoint) — don't overwrite it with the last model.
+    # Save the final policy as `last/`.
     if accelerator.is_main_process:
         m = accelerator.unwrap_model(compressor)
         last_path = output_dir / "last"
@@ -826,14 +753,6 @@ def train(config: dict):
         m.encoder.save_pretrained(last_path)
         m.save_head(last_path)  # classifier + pooling (attn_query) + pooling_config.json
         tokenizer.save_pretrained(last_path)
-        # Fallback: if eval was disabled or never improved, `best/` may not exist —
-        # save the final model there so downstream paths still resolve.
-        if best_eval_f1 < 0:
-            best_path = output_dir / "best"
-            best_path.mkdir(exist_ok=True)
-            m.encoder.save_pretrained(best_path)
-            m.save_head(best_path)  # classifier + pooling (attn_query) + pooling_config.json
-            tokenizer.save_pretrained(best_path)
         print("RL training complete.")
         if use_wandb:
             wandb.finish()

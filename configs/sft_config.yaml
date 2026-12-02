@@ -25,10 +25,6 @@ save_only_model: true
 save_total_limit: 3
 save_steps: 100
 
-# 0 = no held-out eval (no validation split is bundled). >0 evaluates against
-# hotpot_qa fullwiki `validation` and writes a best-F1 checkpoint to best/.
-eval_steps: 0
-
 mixed_precision: bf16
 logging_steps: 5
 seed: 42

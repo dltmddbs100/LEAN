@@ -22,12 +22,9 @@ rloo:
   group_size: 8   # rollouts per query; each is scored against the mean of the other 7
 
 reward:
-  # reward = f1 + em_coef*em - lambda_compression*(selected/total)*gate
-  lambda_compression: 1.0
-  em_coef: 1.0
+  # reward = f1 + em - (selected/total)*gate
   gate_metric: f1sq   # none | f1 | f1sq | em. Gates the compression penalty on answer
                       # quality, so compressing only pays while the answer survives.
-                      # f1sq is steepest (gate 0.16 at f1=0.4) — scale lambda to match.
 
 # Episodes: {"query": str, "answer": [str], "passages": [[str]]}, pre-split offline.
 # Retrieved (not gold) context, so the answer is present only ~50-60% of the time,
@@ -35,8 +32,9 @@ reward:
 train_data_path: data/rl/hotpotqa_nq_train.jsonl
 train_num_samples: -1
 
-rollout_batch_size: 16      # queries per step; x group_size = 128 rollouts
-update_batch_size: 64       # passages per forward during the update
+rollout_batch_size: 16      # queries per step; x group_size = 128 rollouts, the
+                            # effective RLOO batch (one gradient update per step)
+update_batch_size: 64       # passages per forward during the update; not the RLOO batch
 rollout_temperature: 3.0    # >1 softens saturated post-SFT logits. Same value at
                             # sampling and in the loss; greedy eval unaffected.
 entropy_coef: 0
@@ -48,10 +46,9 @@ max_steps: 10000
 gradient_clip: 1.0
 save_steps: 500
 
-# Held-out eval, off by default (no dev split is bundled). {output_dir}/last is still
-# written and best/ falls back to the same weights. To enable, set eval_steps > 0 and
-# uncomment below: each dev set is logged separately under eval/{name}/top{k}_*, and
-# best/ selects on the mean of best_metric. ctxdep_path is an optional subset whose
+# Held-out eval, off by default (no dev split is bundled); {output_dir}/last is written
+# either way. To enable, set eval_steps > 0 and uncomment below: each dev set is logged
+# separately under eval/{name}/top{k}_*. ctxdep_path is an optional subset whose
 # questions the reader cannot answer without context.
 eval_steps: 0
 eval_before_train: false
@@ -62,7 +59,6 @@ eval_before_train: false
 #   - name: nq
 #     path: data/rl/dev/nq_dev_top5.jsonl
 #     ctxdep_path: data/rl/dev/nq_dev_top5_ctxdep.jsonl
-# best_metric: f1
 # eval_num_samples: -1
 # eval_batch_size: 128
 

@@ -47,6 +47,8 @@ class RLOOAlgorithm:
     The update is vanilla REINFORCE: one on-policy epoch, plain
     ``-advantage * log_prob``, no KL and no importance-sampling clip. RLOO lives
     in the advantage estimator — the caller uses ``compute_rloo_advantages``.
+    An episode's log_prob is the mean over its sentences, i.e. the mask
+    log-probability divided by the number of sentences.
     `group_size` is stored here for the training loop to read back when expanding
     the rollout buffer.
 
