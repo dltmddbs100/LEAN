@@ -269,9 +269,12 @@ If you find this work useful, please cite:
 ```bibtex
 @inproceedings{lean2027,
       title={LEAN: Lightweight Evidence Extraction for Advanced Context Compression through Goal-aligned Training},
-      author={TBA},
+      author={Seungyoon Lee and Seongtae Hong and Sungbin Han and Jungseob Lee and Chanjun Park and Heuiseok Lim},
       booktitle={Proceedings of the AAAI Conference on Artificial Intelligence},
       year={2027},
+      eprint={2612.03679},
+      archivePrefix={arXiv},
+      primaryClass={cs.CL},
 }
 ```
 
