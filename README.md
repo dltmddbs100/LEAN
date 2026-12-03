@@ -2,10 +2,9 @@
 
 # ✂️ LEAN: Lightweight Evidence Extraction for<br>Advanced Context Compression through Goal-aligned Training
 
-<!-- TODO: once the paper is out, set the arXiv ID in the arXiv badge and replace every "#" link below with the paper URL. -->
 
 [![Conference](https://img.shields.io/badge/%F0%9F%87%A8%F0%9F%87%A6%20AAAI_2027-grey.svg?style=flat)](https://aaai.org/conference/aaai/aaai-27/)
-[![arXiv](https://img.shields.io/badge/arXiv-coming_soon-B31B1B.svg)](#)
+[![arXiv](https://img.shields.io/badge/arXiv-2612.03679-B31B1B.svg)](https://arxiv.org/abs/2612.03679)
 [![License: MIT](https://img.shields.io/badge/Code-MIT-green.svg)](LICENSE)
 [![LEAN-base](https://img.shields.io/badge/%F0%9F%A4%97%20Model-LEAN--base-yellow.svg)](https://huggingface.co/nlpai-lab/LEAN-base)
 [![LEAN-large](https://img.shields.io/badge/%F0%9F%A4%97%20Model-LEAN--large-yellow.svg)](https://huggingface.co/nlpai-lab/LEAN-large)
@@ -14,13 +13,13 @@
 
 <sub>2WikiMultihopQA, Llama-3.3-70B-Instruct reader, top-5 to top-20 retrieved passages.</sub>
 
-**[📄 Paper](#) · [✨ Overview](#overview) · [🤗 Models](#models) · [⚙️ Installation](#installation) · [🚀 Usage](#usage) · [📊 Key Results](#key-results) · [📌 Citation](#citation)**
+**[📄 Paper](https://arxiv.org/abs/2612.03679) · [✨ Overview](#overview) · [🤗 Models](#models) · [⚙️ Installation](#installation) · [🚀 Usage](#usage) · [📊 Key Results](#key-results) · [📌 Citation](#citation)**
 
 </div>
 
 ---
 
-*This repository contains the training code for our paper [**LEAN**](#), a 0.1B-parameter
+*This repository contains the training code for our paper [**LEAN**](https://arxiv.org/abs/2612.03679), a 0.1B-parameter
 extractive context compressor for retrieval-augmented generation. LEAN makes a keep/drop
 decision for every retrieved sentence in a single encoder pass, and is trained with
 reinforcement learning on the reader's own answers, so that it learns how much context
